@@ -390,13 +390,21 @@ function getEffectiveHighestSpellLevel(actor, mode, type) {
   return getHighestSpellLevelByType(type, effectiveLevel);
 }
 
+function getCastingStat(actor, mode) {
+  const stored = actor.getFlag(MODULE_ID, modeFlag(mode, "stat"));
+  if (stored) return stored;
+  if (mode === "fruit" && actor.type === "character" && actor.getRollData?.()?.willpower?.total != null) {
+    return "willpower";
+  }
+  return "cha";
+}
+
 function buildTemplateData(actor, mode = "fruit") {
   const typeKey = modeFlag(mode, "type");
   const nameKey = modeFlag(mode, "name");
   const imgKey  = modeFlag(mode, "img");
   const bonusKey = modeFlag(mode, "bonus");
   const curKey = modeFlag(mode, "cur");
-  const statKey = modeFlag(mode, "stat");
 
   const fruitType =
     (actor.getFlag(MODULE_ID, typeKey) ??
@@ -409,7 +417,7 @@ function buildTemplateData(actor, mode = "fruit") {
   const fruitImg = (actor.getFlag(MODULE_ID, imgKey) ?? null);
   const bonusCharges = Number(actor.getFlag(MODULE_ID, bonusKey) ?? 0);
 
-  const castingStat = (actor.getFlag(MODULE_ID, statKey) ?? "cha");
+  const castingStat = getCastingStat(actor, mode);
   const { saveDC: fruitSaveDC, attackModSigned: fruitAttackModSigned } =
     computeCastingStats(actor, castingStat);
 
@@ -491,15 +499,15 @@ function wireTabInteractions(rootEl, actor, mode = "fruit") {
   const lastKey = modeFlag(mode, "last");
   const statKey = modeFlag(mode, "stat");
 
-  if (!rootEl.dataset.dftAutosynced) {
+  if (actor.isOwner && !rootEl.dataset.dftAutosynced) {
     rootEl.dataset.dftAutosynced = "1";
     queueMicrotask(async () => {
       try {
-        const desired = actor.getFlag(MODULE_ID, statKey) ?? "cha";
+        const desired = getCastingStat(actor, mode);
         const last = actor.getFlag(MODULE_ID, lastKey) ?? null;
-        if (last !== desired) {
+        if (last !== castingStatSyncKey(desired)) {
           await applyCastingStatToAllManagedItems(actor, desired, mode);
-          await actor.setFlag(MODULE_ID, lastKey, desired);
+          await actor.setFlag(MODULE_ID, lastKey, castingStatSyncKey(desired));
           rerenderAllActorSheets(actor);
         }
       } catch (e) {
@@ -527,7 +535,7 @@ function wireTabInteractions(rootEl, actor, mode = "fruit") {
       await actor.setFlag(MODULE_ID, statKey, next);
 
       await applyCastingStatToAllManagedItems(actor, next, mode);
-      await actor.setFlag(MODULE_ID, lastKey, next);
+      await actor.setFlag(MODULE_ID, lastKey, castingStatSyncKey(next));
 
       rerenderAllActorSheets(actor);
     });
@@ -793,9 +801,8 @@ async function handleItemDrop(event, actor, mode) {
     await created.setFlag(MODULE_ID, "defaultCastLevelMode", "ask");
   }
 
-  const castingStat = actor.getFlag(MODULE_ID, modeFlag(mode, "stat")) ?? "cha";
+  const castingStat = getCastingStat(actor, mode);
   await applyCastingStatToItemActivities(created, castingStat, actor);
-  await actor.setFlag(MODULE_ID, modeFlag(mode, "last"), castingStat);
 
   rerenderAllActorSheets(actor);
   if (game.user.isGM) created.sheet?.render(true);
@@ -947,8 +954,9 @@ async function refillCharges(actor, mode) {
   rerenderAllActorSheets(actor);
 }
 
-function halfUpFormula(varPath) {
-  return `floor((${varPath} + 1) / 2)`;
+// Bump the sync key when already-managed activities need their formulas repaired.
+function castingStatSyncKey(stat) {
+  return `2:${stat}`;
 }
 
 function getFormulasForStat(stat, actor) {
@@ -957,11 +965,11 @@ function getFormulasForStat(stat, actor) {
       const half = getNpcCrHalfUpMin1(actor);
       return {
         dcFormula: `10 + ${half}`,
-        atkFormula: `8 + ${half}`
+        atkFormula: `2 + ${half}`
       };
     }
 
-    const halfUp = halfUpFormula("@willpower.total");
+    const halfUp = "ceil(@willpower.total / 2)";
     return {
       dcFormula: `10 + ${halfUp}`,
       atkFormula: `2 + ${halfUp}`
@@ -974,42 +982,30 @@ function getFormulasForStat(stat, actor) {
   };
 }
 
-function listActivityIds(item) {
-  const acts = item?.system?.activities;
-  if (!acts) return [];
-  if (typeof acts === "object") return Object.keys(acts);
-  return [];
-}
-
 async function applyCastingStatToItemActivities(item, castingStat, actor) {
   const { dcFormula, atkFormula } = getFormulasForStat(castingStat, actor);
-  const ids = listActivityIds(item);
-  if (!ids.length) return;
+  const activities = item.system?.activities;
+  if (!activities) return;
 
   const update = {};
 
-  for (const id of ids) {
+  for (const [id, activity] of activities.entries()) {
     const base = `system.activities.${id}`;
+    const dc = activity.save?.dc;
+    const attack = activity.attack;
 
-    if (foundry.utils.hasProperty(item, `${base}.save.dc`)) {
-      foundry.utils.setProperty(update, `${base}.save.dc.calculation`, "formula");
-      foundry.utils.setProperty(update, `${base}.save.dc.formula`, dcFormula);
+    if (dc && (dc.calculation !== "" || dc.formula !== dcFormula)) {
+      update[`${base}.save.dc.calculation`] = "";
+      update[`${base}.save.dc.formula`] = dcFormula;
     }
 
-    if (foundry.utils.hasProperty(item, `${base}.attack`)) {
-      foundry.utils.setProperty(update, `${base}.attack.flat`, true);
-      foundry.utils.setProperty(update, `${base}.attack.ability`, "none");
-      foundry.utils.setProperty(update, `${base}.attack.bonus`, atkFormula);
+    if (attack && (!attack.flat || attack.bonus !== atkFormula)) {
+      update[`${base}.attack.flat`] = true;
+      update[`${base}.attack.bonus`] = atkFormula;
     }
   }
 
-  if (!Object.keys(update).length) return;
-
-  try {
-    await item.update(update);
-  } catch (e) {
-    console.warn(`${MODULE_ID} | Failed to apply formulas to ${item.name}`, e, update);
-  }
+  if (Object.keys(update).length) await item.update(update);
 }
 
 async function applyCastingStatToAllManagedItems(actor, castingStat, mode) {
@@ -1228,7 +1224,7 @@ function computeCastingStats(actor, castingStat) {
 
   if (castingStat === "willpower") {
     const wp = getWillpowerTotal(actor);
-    const halfUp = Math.floor((wp + 1) / 2);
+    const halfUp = Math.ceil(wp / 2);
     const saveDC = 10 + halfUp;
     const attackMod = 2 + halfUp;
     return { saveDC, attackMod, attackModSigned: formatSigned(attackMod) };
